@@ -56,14 +56,24 @@ class LanScreen(a: MainActivity, private val auto: JSONObject? = null) : Screen(
 		host.addView(ui.space(8))
 		host.addView(ui.chips(GameConfig.CLOCKS.mapIndexed { i, (m, inc) -> GameConfig.clockLabel(m, inc) to (i == clock) }, 4) { st.setStr("lanClock", "$it"); a.refresh() })
 		host.addView(ui.space(8))
-		val customs = VariantStore.list(st).filter { it.players == 2 && !it.setup && !it.anyPlayerSetting }
+		val customs = VariantStore.list(st).toList()
 		val custom = st.str("lanCustom", "-1").toInt().takeIf { it in customs.indices } ?: -1
 		host.addView(ui.chips(V.NAMES.mapIndexed { i, n -> n to (custom < 0 && i == variant) }, 4) { st.setStr("lanVariant", "$it"); st.setStr("lanCustom", "-1"); a.refresh() })
 		if (customs.isNotEmpty()) {
 			host.addView(ui.space(8))
 			host.addView(ui.sub("Свои варианты из конструктора:"))
 			host.addView(ui.chips(customs.mapIndexed { i, cv -> cv.name to (i == custom) }, 2) { st.setStr("lanCustom", "$it"); a.refresh() })
-			if (custom >= 0) host.addView(ui.sub("Вариант целиком перешлётся сопернику, ставить его у себя не нужно. Часов в своих вариантах пока нет — контроль времени не действует."))
+			if (custom >= 0) {
+				host.addView(ui.sub("Вариант целиком перешлётся сопернику, ставить его у себя не нужно. Часов в своих вариантах пока нет — контроль времени не действует."))
+				val cv = customs[custom]
+				if (cv.players == 4) {
+					val names = listOf("Красные", "Синие", "Жёлтые", "Зелёные")
+					val free = guestChoices(cv)
+					val g = st.str("lanGuest", "1").toInt().takeIf { it in free } ?: free.firstOrNull() ?: 1
+					host.addView(ui.sub("За кого играет соперник (остальные места — боты по настройкам «Играть» этого варианта, ходят на твоём телефоне):"))
+					host.addView(ui.chips(free.map { names[it] to (it == g) }, 4) { st.setStr("lanGuest", "${free[it]}"); a.refresh() })
+				} else host.addView(ui.sub("Цвет соперника — противоположный твоему («Я белыми» / «Я чёрными»)."))
+			}
 		}
 		host.addView(ui.space(10))
 		host.addView(ui.button("Создать и ждать соперника") { st.setStr("lanName", nameField.text.toString().trim()); startHost(color, clock, variant, if (custom >= 0) customs[custom] else null) })
@@ -119,6 +129,19 @@ class LanScreen(a: MainActivity, private val auto: JSONObject? = null) : Screen(
 		return ui.scroll(box)
 	}
 
+	// за какие цвета может играть подключившийся: те, чьим типом задано «по выбору»
+	private fun guestChoices(v: ru.cersat.chessics.chess.Variant) = (0 until v.players).filter { v.ptype[it] == ru.cersat.chessics.chess.Variant.PT_CHOSEN }
+
+	// сиденья хозяина: соперник — «L», зомби/шахующий/пропускающий/выключенный — по типу, остальные — боты из настроек варианта; кто-то из своих должен остаться человеком
+	private fun hostSeats(v: ru.cersat.chessics.chess.Variant, guest: Int): List<String> {
+		val fairyOk = ru.cersat.chessics.chess.FairyVariant.plan(v).plan != null
+		val seats = (0 until v.players).map { c ->
+			if (c == guest) "L" else forcedSeat(v, c) ?: st.str("var_seat_$c", if (c == 0) "H" else "M2").let { s -> if (s == "L" || s == "N" || s.startsWith("F") && !fairyOk) "M2" else s }
+		}.toMutableList()
+		if (seats.none { it == "H" }) (0 until v.players).firstOrNull { it != guest && forcedSeat(v, it) == null }?.let { seats[it] = "H" }
+		return seats
+	}
+
 	private fun btAllowed() = Build.VERSION.SDK_INT < 31 || a.checkSelfPermission(android.Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
 
 	private fun askBt() {
@@ -151,6 +174,11 @@ class LanScreen(a: MainActivity, private val auto: JSONObject? = null) : Screen(
 		val (m, inc) = GameConfig.CLOCKS[clock]
 		val fen = if (variant == V.CHESS960) V.random960() else Position.START
 		val dealt = custom?.dealt() // перемешанную расстановку выбирает хозяин и шлёт её как есть
+		// места: соперник за одним цветом, остальные — по выбору хозяина; боты, зомби и шахующие играют на телефоне хозяина
+		val guest = if (dealt == null) 0 else if (dealt.players == 2) (if (hostWhite) 1 else 0)
+			else guestChoices(dealt).let { f -> st.str("lanGuest", "1").toInt().takeIf { it in f } ?: f.firstOrNull() ?: 1 }
+		val seatsHost: List<String> = if (dealt == null) emptyList() else hostSeats(dealt, guest)
+		if (dealt != null && guest !in guestChoices(dealt)) { a.toast("В этом варианте нет места, за которое мог бы играть соперник"); return }
 		val info = ui.sub("Жду соперника…", 14f)
 		dialog = a.dialog("Партия создана", info, "Отмена" to { waiting?.stop?.invoke(); waiting = null }, cancelable = false)
 		val onLink: (Link) -> Unit = { l ->
@@ -158,9 +186,10 @@ class LanScreen(a: MainActivity, private val auto: JSONObject? = null) : Screen(
 			l.start()
 			l.attach { o ->
 				if (o.optString("t") == "hello" && dealt != null) {
-					l.send(JSONObject().put("t", "start").put("name", myName).put("custom", dealt.json()).put("hostWhite", hostWhite))
+					l.send(JSONObject().put("t", "start").put("name", myName).put("custom", dealt.json()).put("hostWhite", hostWhite)
+						.put("guest", guest).put("seats", org.json.JSONArray(seatsHost)))
 					dialog?.dismiss()
-					a.push(VariantGameScreen(a, dealt, if (hostWhite) "H" else "L", if (hostWhite) "L" else "H", l, o.optString("name", "Соперник"), dealt = true))
+					a.push(VariantGameScreen(a, dealt, seatsHost[0], seatsHost[1], l, o.optString("name", "Соперник"), dealt = true, extra = seatsHost.drop(2)))
 				} else if (o.optString("t") == "hello") {
 					l.send(JSONObject().put("t", "start").put("name", myName).put("fen", fen).put("variant", variant)
 						.put("m", m).put("inc", inc).put("hostWhite", hostWhite))
@@ -184,7 +213,11 @@ class LanScreen(a: MainActivity, private val auto: JSONObject? = null) : Screen(
 				dialog?.dismiss()
 				val hostWhite = o.optBoolean("hostWhite")
 				val v = try { ru.cersat.chessics.chess.Variant.from(o.getJSONObject("custom")) } catch (e: Exception) { a.toast("Соперник прислал вариант, который не читается"); return@attach }
-				a.push(VariantGameScreen(a, v, if (hostWhite) "L" else "H", if (hostWhite) "H" else "L", l, o.optString("name", "Соперник"), dealt = true))
+				val hs = o.optJSONArray("seats")
+				// у гостя своё место «H», выключенные — «-», все остальные играют на хосте и приходят по сети («L»)
+				val mine = if (hs != null) o.optInt("guest", 1) else if (hostWhite) 1 else 0
+				val seats = (0 until v.players).map { c -> if (c == mine) "H" else if (hs != null && hs.optString(c) == "-") "-" else "L" }
+				a.push(VariantGameScreen(a, v, seats[0], seats[1], l, o.optString("name", "Соперник"), dealt = true, extra = seats.drop(2)))
 			} else if (o.optString("t") == "start") {
 				dialog?.dismiss()
 				val hostWhite = o.optBoolean("hostWhite")

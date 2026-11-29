@@ -170,6 +170,17 @@ class Variant(
 
 	fun copy(): Variant = from(json())
 
+	// двое игроков с одним и тем же условием поражения — это обычное общее условие победы: так вариант считает быстрее и понятен Fairy-Stockfish
+	fun normalized(): Variant {
+		if (players != 2 || loss[0] == L_DEFAULT || loss[0] != loss[1] || loss[0] == L_LINK || (win != WIN_MATE && win != WIN_CAPTURE_ROYAL && win != WIN_ALL && win != WIN_CHECKS)) return this
+		if (loss[0] == L_CHECKS && lossN[0] != lossN[1]) return this
+		val d = copy()
+		d.win = when (loss[0]) { L_KING -> WIN_CAPTURE_ROYAL; L_ALL -> WIN_ALL; L_CHECKS -> WIN_CHECKS; else -> WIN_MATE }
+		if (loss[0] == L_CHECKS) d.nChecks = lossN[0]
+		d.loss = IntArray(4)
+		return d
+	}
+
 	// изменить размер, сохранив то, что помещается
 	fun resize(nw: Int, nh: Int) {
 		val c = IntArray(nw * nh); val l = BooleanArray(nw * nh); val hl = BooleanArray(nw * nh)

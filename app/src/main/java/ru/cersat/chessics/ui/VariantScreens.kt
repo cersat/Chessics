@@ -554,7 +554,7 @@ class VariantEditorScreen(a: MainActivity, private val index: Int) : Screen(a) {
 			else rc.addView(ui.text("Внимание: перемешивание включено, но ни одной области не выбрано — инструментом «Перемешать» отметь клетки.", 13f, 0xFFFFB13B.toInt()))
 		}
 		if (v.setup) {
-			rc.addView(ui.sub("Перед партией игроки по очереди ставят фигуры из набора ниже в свои зоны (инструмент «Зона расстановки»). Фигуры, уже стоящие на доске, остаются на местах. Расстановку за Fairy-Stockfish и ботов делает простой алгоритм по материалу, дальше они играют как обычно. Нейросеть и игра по сети в таком варианте не работают."))
+			rc.addView(ui.sub("Перед партией игроки по очереди ставят фигуры из набора ниже в свои зоны (инструмент «Зона расстановки»). Фигуры, уже стоящие на доске, остаются на местах. Расстановку за Fairy-Stockfish и ботов делает простой алгоритм по материалу, дальше они играют как обычно. Нейросеть в таком варианте не работает; по сети играть можно, боты ходят на телефоне хозяина."))
 			val kc = ui.card()
 			kc.addView(ui.text("Набор для расстановки", 15f, bold = true))
 			for (c in 0 until v.players) {
@@ -621,7 +621,7 @@ class VariantEditorScreen(a: MainActivity, private val index: Int) : Screen(a) {
 			val movers = (0 until v.players).filter { v.ptype[it] != Variant.PT_OFF && v.ptype[it] != Variant.PT_SKIP }
 			val teamsLeft = movers.map { v.teams[it] }.toSet()
 			if (teamsLeft.size < 2) plc.addView(ui.text("Внимание: ходящих команд меньше двух — партия закончится сразу.", 13f, 0xFFFFB13B.toInt()))
-			if (v.players == 4) plc.addView(ui.sub("Игроки одной команды не бьют друг друга. Побеждает команда, оставшаяся последней, если у неё есть ходящий игрок. В игре с Fairy-Stockfish и по сети особые условия, команды и пропуск хода не работают."))
+			if (v.players == 4) plc.addView(ui.sub("Игроки одной команды не бьют друг друга. Побеждает команда, оставшаяся последней, если у неё есть ходящий игрок. Fairy-Stockfish играет только когда у двух сторон одинаковое условие поражения; по сети такие варианты работают, боты ходят на телефоне хозяина."))
 		}
 		box.addView(plc)
 
@@ -787,7 +787,7 @@ class VariantSetupScreen(a: MainActivity, private val index: Int) : Screen(a) {
 		val box = ui.col(16, 12)
 		box.addView(ui.row(10, ui.button("‹", false) { a.pop() }, ui.title(v.name)))
 		box.addView(ui.sub("${v.w}×${v.h} · ${winText(v)} · ${Variant.STALEMATE_NAMES[v.stalemate].lowercase()}" + if (v.players == 4) " · команды: " + teamsLine(v) else ""))
-		val fairy = FairyVariant.plan(v)
+		val fairy = FairyVariant.plan(v.normalized())
 		val noNeural = v.players == 4 || v.setup || v.anyPlayerSetting
 		val options = VBots.OPTIONS.filter { !(noNeural && it == "N") } + if (fairy.plan != null) VBots.FAIRY else emptyList()
 		val names = if (v.players == 4) listOf("Красные", "Синие", "Жёлтые", "Зелёные") else listOf("Белые", "Чёрные")
@@ -818,10 +818,12 @@ class VariantSetupScreen(a: MainActivity, private val index: Int) : Screen(a) {
 
 // Сиденья: "H" человек, "N" нейросеть через промпт, "L" соперник по сети, остальные — боты (VBots).
 // На четверых сидений четыре (белые/чёрные = первое/второе, extra — третье и четвёртое).
-class VariantGameScreen(a: MainActivity, private val base: Variant, white: String, black: String,
+class VariantGameScreen(a: MainActivity, base0: Variant, white: String, black: String,
 	private val link: ru.cersat.chessics.data.Link? = null, private val remoteName: String = "", dealt: Boolean = false,
 	extra: List<String> = emptyList()) : Screen(a) {
-	private val seats = (listOf(white, black) + extra).mapIndexed { c, s -> forcedSeat(base, c) ?: s }
+	private val base = base0.normalized()
+	// в сетевой партии сиденья уже расписаны хозяином: свои — «H», чужие — «L»; боты и зомби играют на хосте
+	private val seats = (listOf(white, black) + extra).mapIndexed { c, s -> if (link != null) s else forcedSeat(base, c) ?: s }
 	private val n = base.players
 	private val placing0 = base.setup
 	private val pool = Array(4) { mutableListOf<Int>() } // набор фигур каждого цвета при расстановке
@@ -855,7 +857,7 @@ class VariantGameScreen(a: MainActivity, private val base: Variant, white: Strin
 	}
 	init { if (!placing0) makeBots() }
 	private var linkLost = false
-	private val remoteColor = seats.indexOf("L")
+	private fun myTeam() = seats.indices.firstOrNull { seats[it] == "H" }?.let { pos.team(it) } ?: -1
 	private val neuralBox by lazy { ui.col(0, 0) }
 	private var manualBottom = -1
 
@@ -867,12 +869,17 @@ class VariantGameScreen(a: MainActivity, private val base: Variant, white: Strin
 	private fun onRemote(o: JSONObject) {
 		when (o.optString("t")) {
 			"vmove" -> {
-				if (result >= 0 || pos.turn != remoteColor || o.optInt("ply") != log.size) return
+				if (result >= 0 || placing || seats[pos.turn] != "L" || o.optInt("ply") != log.size) return
 				val m = pos.legal().firstOrNull { VM.from(it) == o.optInt("f") && VM.to(it) == o.optInt("to") && VM.promo(it) == o.optInt("p") }
 				if (m == null) { a.toast("Соперник прислал ход, которого нет по правилам — партии разошлись"); return }
 				apply(m)
 			}
-			"resign" -> finish(1 - pos.team(remoteColor), "соперник сдался")
+			"vplace" -> {
+				val c = o.optInt("c"); val code = o.optInt("code"); val cell = o.optInt("cell")
+				if (result >= 0 || !placing || placeColor != c || seats[c] != "L" || !pool[c].contains(code) || cell !in freeZone(c)) return
+				putPiece(c, code, cell)
+			}
+			"resign" -> resign(o.optInt("team", 1 - pos.team(seats.indexOf("L").coerceAtLeast(0))), "соперник сдался")
 		}
 	}
 	private val log = ArrayList<String>()
@@ -967,7 +974,7 @@ class VariantGameScreen(a: MainActivity, private val base: Variant, white: Strin
 		val humanTeams = humans.filter { !pos.out[it] }.map { pos.team(it) }.toSet()
 		if (result < 0 && humanTeams.size == 1) controls.addView(ui.button("⚑ Сдаться", false) {
 			a.dialog("Сдаться?", ui.sub("Партия будет проиграна."), "Сдаться" to {
-				link?.send(JSONObject().put("t", "resign"))
+				link?.send(JSONObject().put("t", "resign").put("team", humanTeams.first()))
 				resign(humanTeams.first())
 			}, "Играть дальше" to {})
 		}, ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
@@ -981,10 +988,10 @@ class VariantGameScreen(a: MainActivity, private val base: Variant, white: Strin
 	}
 
 	// сдача: остаётся одна команда — она побеждает; иначе команда сдавшегося выбывает, а остальные доигрывают
-	private fun resign(team: Int) {
+	private fun resign(team: Int, why: String = "сдача") {
 		val others = (0 until n).filter { seats[it] != "-" && !pos.out[it] && pos.team(it) != team }.map { pos.team(it) }.toSet()
-		if (others.size <= 1) { finish(others.firstOrNull() ?: VPos.DRAW, "сдача"); return }
-		for (c in 0 until n) if (pos.team(c) == team && !pos.out[c] && seats[c] != "-") { pos.out[c] = true; pos.outWhy[c] = "сдача" }
+		if (others.size <= 1) { finish(others.firstOrNull() ?: VPos.DRAW, why); return }
+		for (c in 0 until n) if (pos.team(c) == team && !pos.out[c] && seats[c] != "-") { pos.out[c] = true; pos.outWhy[c] = why }
 		val r = pos.result()
 		if (r >= 0) finish(r, reasonFor(r)) else { redraw(); maybeBot() }
 	}
@@ -1024,6 +1031,7 @@ class VariantGameScreen(a: MainActivity, private val base: Variant, white: Strin
 	}
 
 	private fun putPiece(c: Int, code: Int, cell: Int) {
+		if (link != null && seats[c] != "L") link.send(JSONObject().put("t", "vplace").put("c", c).put("code", code).put("cell", cell))
 		pool[c].remove(code)
 		pos.sq[cell] = code
 		Sounds.play(a, Sounds.Kind.MOVE)
@@ -1044,7 +1052,7 @@ class VariantGameScreen(a: MainActivity, private val base: Variant, white: Strin
 			break
 		}
 		redraw()
-		if (seats[placeColor] != "H") {
+		if (seats[placeColor] != "H" && seats[placeColor] != "L") {
 			val my = token
 			BotRunner.main.postDelayed({ if (token == my && placing) botPlace(placeColor) }, 150)
 		}
@@ -1095,7 +1103,7 @@ class VariantGameScreen(a: MainActivity, private val base: Variant, white: Strin
 
 	private fun apply(m: Int) {
 		if (result >= 0 || placing || m !in pos.legal()) return
-		if (link != null && seats[pos.turn] == "H") link.send(JSONObject().put("t", "vmove").put("f", VM.from(m)).put("to", VM.to(m)).put("p", VM.promo(m)).put("ply", log.size))
+		if (link != null && seats[pos.turn] != "L") link.send(JSONObject().put("t", "vmove").put("f", VM.from(m)).put("to", VM.to(m)).put("p", VM.promo(m)).put("ply", log.size))
 		val cap = pos.sq[VM.to(m)] != 0 || VM.flags(m) and VM.EP != 0
 		log.add(pos.moveName(m))
 		logEn.add(Neural.name(pos, m))
@@ -1250,7 +1258,7 @@ class VariantGameScreen(a: MainActivity, private val base: Variant, white: Strin
 	override fun dispose() {
 		token++
 		if (fairyPlan != null) Stockfish.fairyCustom.stop()
-		if (link != null) { if (result < 0) link.send(JSONObject().put("t", "resign")); link.close() }
+		if (link != null) { if (result < 0 && myTeam() >= 0) link.send(JSONObject().put("t", "resign").put("team", myTeam())); link.close() }
 	}
 }
 
