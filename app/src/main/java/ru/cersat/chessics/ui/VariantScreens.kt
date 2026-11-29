@@ -60,9 +60,12 @@ object VArt {
 	private val text = Paint(Paint.ANTI_ALIAS_FLAG).apply { textAlign = Paint.Align.CENTER; isFakeBoldText = true }
 	private val dst = RectF()
 
-	fun draw(ctx: Context, c: Canvas, d: PieceDef, color: Int, l: Float, t: Float, s: Float, four: Boolean = false) {
-		if (d.art in 1..6) {
-			val b = if (four) Four4Art.get(ctx, F4.make(color, d.art)) else PieceArt.get(ctx, Shop.pieces(ctx).set, P.make(color, d.art))
+	// foe — фигура нарисована для соперника: у неё может быть другой вид
+	fun draw(ctx: Context, c: Canvas, d: PieceDef, color: Int, l: Float, t: Float, s: Float, four: Boolean = false, foe: Boolean = false) {
+		val art = d.shownArt(foe)
+		val symbol = d.shownSymbol(foe)
+		if (art in 1..6) {
+			val b = if (four) Four4Art.get(ctx, F4.make(color, art)) else PieceArt.get(ctx, Shop.pieces(ctx).set, P.make(color, art))
 			if (b != null) {
 				dst.set(l, t, l + s, t + s)
 				c.drawBitmap(b, null, dst, fill)
@@ -76,11 +79,11 @@ object VArt {
 		c.drawCircle(cx, cy, s * 0.4f, fill)
 		fill.style = Paint.Style.STROKE; fill.strokeWidth = s * 0.06f; fill.color = inkColor
 		c.drawCircle(cx, cy, s * 0.4f, fill)
-		if (d.royal) { fill.strokeWidth = s * 0.03f; c.drawCircle(cx, cy, s * 0.31f, fill) }
+		if (d.royal && !(foe && d.disguised())) { fill.strokeWidth = s * 0.03f; c.drawCircle(cx, cy, s * 0.31f, fill) }
 		fill.style = Paint.Style.FILL
-		text.textSize = s * (if (d.symbol.length > 1) 0.3f else 0.42f)
+		text.textSize = s * (if (symbol.length > 1) 0.3f else 0.42f)
 		text.color = inkColor
-		c.drawText(d.symbol, cx, cy - (text.descent() + text.ascent()) / 2, text)
+		c.drawText(symbol, cx, cy - (text.descent() + text.ascent()) / 2, text)
 	}
 }
 
@@ -92,6 +95,7 @@ class VBoardView(ctx: Context) : View(ctx) {
 	var sq: IntArray = v.cells
 	var flipped = false // на двоих — доска вверх ногами
 	var seatDown = 0 // на четверых — чья сторона внизу
+	var viewer = -1 // чьими глазами смотрим: фигуры чужих команд рисуются так, как их видят соперники; -1 — всё как есть
 	var lastMove = 0
 	var check = -1
 	var legal: List<Int> = emptyList()
@@ -196,7 +200,7 @@ class VBoardView(ctx: Context) : View(ctx) {
 		for (i in sq.indices) {
 			val code = sq[i]
 			if (code == 0 || !v.has(code)) continue
-			VArt.draw(context, c, v.piece(code), code shr 8, col(i) * s, row(i) * s, s, four)
+			VArt.draw(context, c, v.piece(code), code shr 8, col(i) * s, row(i) * s, s, four, viewer >= 0 && v.teams[code shr 8] != v.teams[viewer])
 		}
 		fx.drawOver(c, if (hint != 0) VM.from(hint) else -1, if (hint != 0) VM.to(hint) else -1)
 		if (selected >= 0) {
@@ -428,9 +432,9 @@ class VariantEditorScreen(a: MainActivity, private val index: Int) : Screen(a) {
 		val bc = ui.card()
 		bc.addView(ui.text("Доска", 17f, bold = true))
 		bc.addView(ui.sub("Игроков"))
-		bc.addView(ui.chips(listOf("Двое" to (v.players == 2), "Четверо (команды 1+3 и 2+4)" to (v.players == 4)), 2) { v.switchPlayers(if (it == 0) 2 else 4); if (color >= v.players) color = 0; save(); a.refresh() })
+		bc.addView(ui.chips(listOf("Двое" to (v.players == 2), "Четверо (команды по умолчанию 1+3 и 2+4)" to (v.players == 4)), 2) { v.switchPlayers(if (it == 0) 2 else 4); if (color >= v.players) color = 0; save(); a.refresh() })
 		if (v.players == 4) {
-			bc.addView(ui.sub("Доска квадратная; ходят по кругу, фигуры напарника брать нельзя. Углы закрой инструментом «Блок клетки». Рокировки и взятия на проходе здесь нет."))
+			bc.addView(ui.sub("Доска квадратная; ходят по кругу, фигуры союзников брать нельзя (команды задаются в карточке «Игроки»). Углы закрой инструментом «Блок клетки». Рокировки и взятия на проходе здесь нет."))
 			bc.addView(ui.stepper("Сторона доски", v.w, { d -> val n = (v.w + d).coerceIn(Variant.MIN, Variant.MAX); if (n != v.w) { v.resize(n, n); save(); a.refresh() } }, 1))
 		} else {
 			bc.addView(ui.stepper("Ширина", v.w, { d -> val nw = (v.w + d).coerceIn(Variant.MIN, Variant.MAX); if (nw != v.w) { v.resize(nw, v.h); save(); a.refresh() } }, 1))
@@ -578,6 +582,49 @@ class VariantEditorScreen(a: MainActivity, private val index: Int) : Screen(a) {
 		}
 		box.addView(rc)
 
+		// игроки
+		val plc = ui.card()
+		plc.addView(ui.text("Игроки", 17f, bold = true))
+		plc.addView(ui.sub("Для каждого: тип, чем он проигрывает и" + (if (v.players == 4) " в какой команде играет (команд до ${Variant.TEAMS_MAX})." else " ничего больше — команды на двоих заданы.") + " Игрок, который проиграл, выбывает: его фигуры остаются на доске, но не ходят и не бьют."))
+		val defaultLoss = when (v.win) { Variant.WIN_CAPTURE_ROYAL -> "взятие короля"; Variant.WIN_ALL -> "взятие всех фигур"; Variant.WIN_CHECKS -> "${v.nChecks} шахов"; else -> "мат" }
+		val typeHelp = listOf("Человек или бот — выбирается перед партией.", "Ходит случайно. В выборе игроков за него выбирать нельзя.",
+			"Его нет в партии, фигуры не ставятся.", "Не ходит, но его фигуры дают шах и защищают клетки от короля (при поражении матом или шахами).", "Если может, ходит так, чтобы поставить шах сопернику, иначе — случайно.")
+		for (c in 0 until v.players) {
+			plc.addView(ui.space(10))
+			plc.addView(ui.text(colorNames[c], 16f, bold = true))
+			val types = (0..4).filter { !(it == Variant.PT_OFF && v.players == 2) }
+			plc.addView(ui.chips(types.map { Variant.PT_NAMES[it] to (v.ptype[c] == it) }, 3) { v.ptype[c] = types[it]; v.fixPlayers(); save(); a.refresh() })
+			plc.addView(ui.sub(typeHelp[v.ptype[c]]))
+			if (v.ptype[c] == Variant.PT_OFF) continue
+			plc.addView(ui.sub("Проигрывает от"))
+			val lossNames = Variant.L_NAMES.mapIndexed { i, n -> if (i == Variant.L_DEFAULT) "Как в правилах ($defaultLoss)" else if (i == Variant.L_CHECKS) "Получил ${v.lossN[c]} шахов" else n }
+			plc.addView(ui.chips(lossNames.mapIndexed { i, n -> n to (v.loss[c] == i) }, 2) { i ->
+				v.loss[c] = i
+				if (i == Variant.L_LINK) { val others = (0 until v.players).filter { it != c && v.ptype[it] != Variant.PT_OFF }; if (v.lossTo[c] !in others) v.lossTo[c] = others.firstOrNull() ?: 0; if (others.isEmpty()) v.loss[c] = 0 }
+				save(); a.refresh()
+			})
+			if (v.loss[c] == Variant.L_CHECKS) plc.addView(ui.stepper("Сколько шахов", v.lossN[c], { d -> v.lossN[c] = (v.lossN[c] + d).coerceIn(1, 20); save(); a.refresh() }, 1))
+			if (v.loss[c] == Variant.L_LINK) {
+				val others = (0 until v.players).filter { it != c && v.ptype[it] != Variant.PT_OFF }
+				plc.addView(ui.sub("Проигрывает, когда проиграет:"))
+				plc.addView(ui.chips(others.map { colorNames[it] to (v.lossTo[c] == it) }, 2) { v.lossTo[c] = others[it]; save(); a.refresh() })
+			}
+			if (v.loss[c] == Variant.L_MATE || v.loss[c] == Variant.L_CHECKS || (v.loss[c] == Variant.L_DEFAULT && (v.win == Variant.WIN_MATE || v.win == Variant.WIN_CHECKS))) {
+				if (v.pieces.none { it.royal }) plc.addView(ui.text("Внимание: нет королевской фигуры — шаха и мата не будет.", 13f, 0xFFFFB13B.toInt()))
+			}
+			if (v.players == 4) {
+				plc.addView(ui.sub("Команда"))
+				plc.addView(ui.chips((0 until Variant.TEAMS_MAX).map { "${it + 1}" to (v.teams[c] == it) }, Variant.TEAMS_MAX) { v.teams[c] = it; save(); a.refresh() })
+			}
+		}
+		run {
+			val movers = (0 until v.players).filter { v.ptype[it] != Variant.PT_OFF && v.ptype[it] != Variant.PT_SKIP }
+			val teamsLeft = movers.map { v.teams[it] }.toSet()
+			if (teamsLeft.size < 2) plc.addView(ui.text("Внимание: ходящих команд меньше двух — партия закончится сразу.", 13f, 0xFFFFB13B.toInt()))
+			if (v.players == 4) plc.addView(ui.sub("Игроки одной команды не бьют друг друга. Побеждает команда, оставшаяся последней, если у неё есть ходящий игрок. В игре с Fairy-Stockfish и по сети особые условия, команды и пропуск хода не работают."))
+		}
+		box.addView(plc)
+
 		// фигуры
 		val pc = ui.card()
 		pc.addView(ui.text("Фигуры", 17f, bold = true))
@@ -632,6 +679,16 @@ class PieceEditorScreen(a: MainActivity, private val vi: Int, private val pi: In
 		box.addView(ui.field(a, d.symbol, "символ", 2) { s -> if (s.isNotBlank()) { d.symbol = s.trim(); save(); grid?.invalidate() } }, ui.lp())
 		box.addView(ui.sub("Рисунок"))
 		box.addView(ui.chips(listOf("Символ", "Пешка", "Конь", "Слон", "Ладья", "Ферзь", "Король").mapIndexed { i, n -> n to (i == d.art) }, 4) { d.art = it; save(); a.refresh() })
+		box.addView(ui.sub("Как фигура выглядит для соперников (для своих и союзников рисуется выбранное выше)"))
+		box.addView(ui.chips((listOf("Так же") + listOf("Символ", "Пешка", "Конь", "Слон", "Ладья", "Ферзь", "Король")).mapIndexed { i, n -> n to (d.artFoe + 1 == i) }, 4) { d.artFoe = it - 1; if (d.artFoe != 0) d.symbolFoe = ""; save(); a.refresh() })
+		if (d.artFoe == 0) box.addView(ui.field(a, d.symbolFoe, "символ для соперников (пусто — как у своих)", 2) { s -> d.symbolFoe = s.trim(); save() }, ui.lp())
+		val pv = ui.row(10)
+		pv.gravity = Gravity.CENTER_VERTICAL
+		pv.addView(ui.sub("Свои:"))
+		pv.addView(object : View(a) { override fun onDraw(c: Canvas) = VArt.draw(context, c, d, 0, 0f, 0f, width.toFloat()) }, LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)))
+		pv.addView(ui.sub("Соперники:"))
+		pv.addView(object : View(a) { override fun onDraw(c: Canvas) = VArt.draw(context, c, d, 1, 0f, 0f, width.toFloat(), false, true) }, LinearLayout.LayoutParams(ui.dp(44), ui.dp(44)))
+		box.addView(pv, ui.lp())
 		box.addView(ui.stepper("Ценность", d.value, { dv -> d.value = (d.value + dv).coerceIn(0, 5000); save(); a.refresh() }, 10, 100))
 		box.addView(ui.chips(listOf("Король" to d.royal, "Пешка" to d.pawn, "Рокируется" to d.castler), 3) {
 			when (it) { 0 -> d.royal = !d.royal; 1 -> d.pawn = !d.pawn; else -> d.castler = !d.castler }
@@ -712,6 +769,14 @@ class FairyVBot(private val ctx: Context, private val elo: Int, private val plan
 	}
 }
 
+// игрок, чей тип задан в варианте, управляется не выбором: "Z" зомби, "C" шахующий, "S" пропускает, "-" выключен
+fun forcedSeat(v: Variant, c: Int): String? = if (c >= v.players) null else when (v.ptype[c]) {
+	Variant.PT_ZOMBIE -> "Z"; Variant.PT_CHECKER -> "C"; Variant.PT_SKIP -> "S"; Variant.PT_OFF -> "-"; else -> null
+}
+
+private fun teamsLine(v: Variant): String = (0 until Variant.TEAMS_MAX).map { t -> (0 until v.players).filter { v.teams[it] == t && v.ptype[it] != Variant.PT_OFF } }
+	.filter { it.isNotEmpty() }.joinToString(" против ") { cs -> cs.joinToString(" + ") { v.colorName(it) } }
+
 class VariantSetupScreen(a: MainActivity, private val index: Int) : Screen(a) {
 	private val st = a.store
 	private fun seat(c: Int, fairyOk: Boolean, noNeural: Boolean) = st.str("var_seat_$c", if (c == 0) "H" else "M2")
@@ -721,15 +786,22 @@ class VariantSetupScreen(a: MainActivity, private val index: Int) : Screen(a) {
 		val v = VariantStore.list(st).getOrNull(index) ?: run { a.pop(); return View(a) }
 		val box = ui.col(16, 12)
 		box.addView(ui.row(10, ui.button("‹", false) { a.pop() }, ui.title(v.name)))
-		box.addView(ui.sub("${v.w}×${v.h} · ${winText(v)} · ${Variant.STALEMATE_NAMES[v.stalemate].lowercase()}" + if (v.players == 4) " · команды: красные + жёлтые против синих + зелёных" else ""))
+		box.addView(ui.sub("${v.w}×${v.h} · ${winText(v)} · ${Variant.STALEMATE_NAMES[v.stalemate].lowercase()}" + if (v.players == 4) " · команды: " + teamsLine(v) else ""))
 		val fairy = FairyVariant.plan(v)
-		val noNeural = v.players == 4 || v.setup
+		val noNeural = v.players == 4 || v.setup || v.anyPlayerSetting
 		val options = VBots.OPTIONS.filter { !(noNeural && it == "N") } + if (fairy.plan != null) VBots.FAIRY else emptyList()
 		val names = if (v.players == 4) listOf("Красные", "Синие", "Жёлтые", "Зелёные") else listOf("Белые", "Чёрные")
 		for (c in 0 until v.players) {
+			if (v.ptype[c] == Variant.PT_OFF) continue
 			val card = ui.card()
-			card.addView(ui.text(names[c], 17f, bold = true))
+			card.addView(ui.text(names[c] + if (v.players == 4) " · команда ${v.teams[c] + 1}" else "", 17f, bold = true))
 			card.addView(ui.space(6))
+			if (v.ptype[c] != Variant.PT_CHOSEN) {
+				card.addView(ui.text(Variant.PT_NAMES[v.ptype[c]], 15f, bold = true))
+				card.addView(ui.sub(when (v.ptype[c]) { Variant.PT_ZOMBIE -> "Ходит случайно."; Variant.PT_SKIP -> "Не ходит, но его фигуры дают шах и защищают клетки."; else -> "Если может, ставит шах, иначе ходит случайно." }))
+				box.addView(card)
+				continue
+			}
 			card.addView(ui.chips(options.map { VBots.title(it) to (it == seat(c, fairy.plan != null, noNeural)) }, 3) { st.setStr("var_seat_$c", options[it]); a.refresh() })
 			box.addView(card)
 		}
@@ -737,7 +809,7 @@ class VariantSetupScreen(a: MainActivity, private val index: Int) : Screen(a) {
 		if (fairy.plan == null) box.addView(ui.text("Fairy-Stockfish в этом варианте не играет: ${fairy.reason}.", 13f, 0xFFFFB13B.toInt()))
 		if (noNeural) box.addView(ui.text("Нейросеть через промпт в этом варианте недоступна (${if (v.players == 4) "четверо игроков" else "расстановка перед партией"}).", 13f, 0xFFFFB13B.toInt()))
 		box.addView(ui.button("Начать партию") {
-			val seats = (0 until v.players).map { seat(it, fairy.plan != null, noNeural) }
+			val seats = (0 until v.players).map { forcedSeat(v, it) ?: seat(it, fairy.plan != null, noNeural) }
 			a.replace(VariantGameScreen(a, v, seats[0], seats[1], extra = seats.drop(2)))
 		})
 		return ui.scroll(box)
@@ -749,13 +821,13 @@ class VariantSetupScreen(a: MainActivity, private val index: Int) : Screen(a) {
 class VariantGameScreen(a: MainActivity, private val base: Variant, white: String, black: String,
 	private val link: ru.cersat.chessics.data.Link? = null, private val remoteName: String = "", dealt: Boolean = false,
 	extra: List<String> = emptyList()) : Screen(a) {
-	private val seats = listOf(white, black) + extra
+	private val seats = (listOf(white, black) + extra).mapIndexed { c, s -> forcedSeat(base, c) ?: s }
 	private val n = base.players
 	private val placing0 = base.setup
 	private val pool = Array(4) { mutableListOf<Int>() } // набор фигур каждого цвета при расстановке
 	private var v: Variant = if (placing0) base.copy().also { d ->
 		// набор для расстановки берётся из отдельного списка варианта, а не с доски; фигуры на доске уже стоят
-		for (c in 0 until d.players) for (k in d.kit[c]) if (k in d.pieces.indices) pool[c].add(Variant.code(k, c))
+		for (c in 0 until d.players) if (d.ptype[c] != Variant.PT_OFF) for (k in d.kit[c]) if (k in d.pieces.indices) pool[c].add(Variant.code(k, c))
 		d.setup = false
 		for (list in d.shuf) list.clear()
 		for (list in pool) list.sortByDescending { c -> d.piece(c).value }
@@ -818,7 +890,10 @@ class VariantGameScreen(a: MainActivity, private val base: Variant, white: Strin
 	private lateinit var controls: LinearLayout
 
 	private fun sideName(c: Int) = v.colorName(c)
-	private fun teamName(t: Int) = if (n == 4) (if (t == 0) "красных и жёлтых" else "синих и зелёных") else (if (t == 0) "белых" else "чёрных")
+	private fun teamName(t: Int): String {
+		val gen = if (n == 4) listOf("красных", "синих", "жёлтых", "зелёных") else listOf("белых", "чёрных")
+		return (0 until n).filter { pos.team(it) == t && seats[it] != "-" }.joinToString(" и ") { gen[it] }
+	}
 
 	override fun build(): View {
 		val root = ui.col(10, 8)
@@ -846,7 +921,7 @@ class VariantGameScreen(a: MainActivity, private val base: Variant, white: Strin
 		if (manualBottom >= 0) return manualBottom
 		val humans = seats.indices.filter { seats[it] == "H" }
 		return when {
-			humans.isEmpty() -> 0
+			humans.isEmpty() -> (0 until n).firstOrNull { seats[it] != "-" } ?: 0
 			humans.size > 1 && seats[if (placing) placeColor else pos.turn] == "H" -> if (placing) placeColor else pos.turn // передают телефон — доска к ходящему
 			else -> humans[0]
 		}
@@ -857,12 +932,15 @@ class VariantGameScreen(a: MainActivity, private val base: Variant, white: Strin
 		board.lastMove = lastMove
 		val live = result < 0 && !placing
 		board.legal = if (live) pos.legal() else emptyList()
-		board.check = if (live) pos.royals(pos.turn).firstOrNull { pos.attacked(it, pos.foe(pos.turn)) } ?: -1 else -1
+		board.check = if (live) pos.royals(pos.turn).firstOrNull { pos.attackedFrom(it, pos.turn) } ?: -1 else -1
 		if (n == 4) board.seatDown = bottomSeat()
+		// фигуры чужих команд рисуются так, как их видит игрок-человек (если он есть)
+		board.viewer = if (seats.any { it == "H" }) bottomSeat() else -1
 		board.clearSel()
 		// полоса: материал, а при конце партии — решающий счёт
-		bar.cp = when (result) { 0 -> 3000; 1 -> -3000; 2 -> 0; else -> pos.material().coerceIn(-3000, 3000) }
-		bar.label = when (result) { 0 -> "1-0"; 1 -> "0-1"; 2 -> "½"; else -> "%+.1f".format(pos.material() / 100f) }
+		val barT = pos.barTeam
+		bar.cp = when { result == VPos.DRAW -> 0; result >= 0 -> if (result == barT) 3000 else -3000; else -> pos.material().coerceIn(-3000, 3000) }
+		bar.label = when { result == VPos.DRAW -> "½"; result >= 0 -> if (result == barT) "1-0" else "0-1"; else -> "%+.1f".format(pos.material() / 100f) }
 		val side = sideName(pos.turn)
 		status.text = if (placing) {
 			"Расстановка: ${sideName(placeColor)} — осталось ${pool[placeColor].size}" + if (seats[placeColor] == "H") "" else " (думает бот)"
@@ -875,8 +953,8 @@ class VariantGameScreen(a: MainActivity, private val base: Variant, white: Strin
 				else -> "Ход: $side"
 			}) +
 				(if (board.check >= 0) " · шах!" else "") +
-				(if (v.win == Variant.WIN_CHECKS) " · шахи ${pos.checks[0]}:${pos.checks[1]} из ${v.nChecks}" else "")
-			2 -> "Ничья · $reason"
+				(if (v.custom) checksNote() else if (v.win == Variant.WIN_CHECKS) " · шахи ${pos.checks[0]}:${pos.checks[1]} из ${v.nChecks}" else "")
+			VPos.DRAW -> "Ничья · $reason"
 			else -> "Победа ${teamName(result)} · $reason"
 		}
 		moves.text = log.chunked(n).mapIndexed { i, p -> "${i + 1}. ${p.joinToString(" ")}" }.joinToString("   ")
@@ -886,14 +964,29 @@ class VariantGameScreen(a: MainActivity, private val base: Variant, white: Strin
 		if (n == 4) controls.addView(ui.button("⟳ Повернуть", false) { manualBottom = (board.seatDown + 1) % 4; redraw() }, ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 		else controls.addView(ui.button("⇅ Перевернуть", false) { board.flipped = !board.flipped; board.invalidate() }, ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 		val humans = seats.indices.filter { seats[it] == "H" }
-		val humanTeams = humans.map { pos.team(it) }.toSet()
+		val humanTeams = humans.filter { !pos.out[it] }.map { pos.team(it) }.toSet()
 		if (result < 0 && humanTeams.size == 1) controls.addView(ui.button("⚑ Сдаться", false) {
 			a.dialog("Сдаться?", ui.sub("Партия будет проиграна."), "Сдаться" to {
 				link?.send(JSONObject().put("t", "resign"))
-				finish(1 - humanTeams.first(), "сдача")
+				resign(humanTeams.first())
 			}, "Играть дальше" to {})
 		}, ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
 		if (result >= 0 && link == null) controls.addView(ui.button("Ещё партия") { a.replace(again()) }, ui.lp(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+	}
+
+	// у кого считаются шахи: сколько получил и сколько нужно для поражения
+	private fun checksNote(): String {
+		val list = (0 until n).filter { seats[it] != "-" && !pos.out[it] && pos.effLoss(it) == Variant.L_CHECKS }
+		return if (list.isEmpty()) "" else " · шахи: " + list.joinToString(", ") { "${v.colorName(it)} ${pos.recv[it]}/${pos.lossN(it)}" }
+	}
+
+	// сдача: остаётся одна команда — она побеждает; иначе команда сдавшегося выбывает, а остальные доигрывают
+	private fun resign(team: Int) {
+		val others = (0 until n).filter { seats[it] != "-" && !pos.out[it] && pos.team(it) != team }.map { pos.team(it) }.toSet()
+		if (others.size <= 1) { finish(others.firstOrNull() ?: VPos.DRAW, "сдача"); return }
+		for (c in 0 until n) if (pos.team(c) == team && !pos.out[c] && seats[c] != "-") { pos.out[c] = true; pos.outWhy[c] = "сдача" }
+		val r = pos.result()
+		if (r >= 0) finish(r, reasonFor(r)) else { redraw(); maybeBot() }
 	}
 
 	private fun again() = VariantGameScreen(a, base, seats[0], seats[1], extra = seats.drop(2))
@@ -1011,18 +1104,22 @@ class VariantGameScreen(a: MainActivity, private val base: Variant, white: Strin
 		lastMove = m
 		val check = pos.inCheck(pos.turn)
 		Sounds.play(a, Sounds.forMove(cap, VM.flags(m) and VM.CASTLE != 0, check))
+		val outBefore = pos.out.copyOf()
 		val r = pos.result()
+		val fresh = (0 until n).filter { pos.out[it] && !outBefore[it] }
+		if (fresh.isNotEmpty() && r < 0) a.toast(fresh.joinToString("; ") { "${v.colorName(it).replaceFirstChar { c -> c.uppercase() }} выбывают: ${pos.outWhy[it]}" })
 		if (r >= 0) { finish(r, reasonFor(r)); return }
 		redraw()
 		maybeBot()
 	}
 
 	private fun reasonFor(r: Int): String {
-		if (r == 2) return when {
+		if (r == VPos.DRAW) return when {
 			pos.quiet >= 50 * n -> "${50} ходов без взятий и ходов пешками"
 			(pos.history[pos.key()] ?: 0) >= 3 -> "троекратное повторение"
 			else -> "пат"
 		}
+		if (v.custom && pos.outReasons().isNotEmpty() && !(v.win == Variant.WIN_HILL && pos.royals(pos.prev()).any { pos.onHill(it) }) && !(v.win == Variant.WIN_PROMO && pos.promoted == r)) return pos.outReasons()
 		val last = pos.prev()
 		return when (v.win) {
 			Variant.WIN_CAPTURE_ROYAL -> "король взят"
@@ -1073,14 +1170,15 @@ class VariantGameScreen(a: MainActivity, private val base: Variant, white: Strin
 	}
 
 	private fun nameOf(c: Int) = if (seats[c] == "L") remoteName.ifEmpty { "Соперник" } else VBots.title(seats[c])
-	private fun sideLine(team: Int) = (0 until n).filter { it and 1 == team }.joinToString(" + ") { nameOf(it) }
+	private fun sideLine(team: Int) = (0 until n).filter { seats[it] != "-" && pos.team(it) == team }.joinToString(" + ") { nameOf(it) }
+	private fun otherLine(team: Int) = (0 until n).filter { seats[it] != "-" && pos.team(it) != team }.joinToString(" + ") { nameOf(it) }
 
 	private fun saveHistory(r: Int, why: String) {
 		if (played.isEmpty()) return
 		val o = JSONObject()
 			.put("date", java.text.SimpleDateFormat("dd.MM.yyyy HH:mm", java.util.Locale.getDefault()).format(java.util.Date()))
-			.put("w", sideLine(0)).put("b", sideLine(1))
-			.put("res", when (r) { 0 -> "1-0"; 1 -> "0-1"; else -> "1/2-1/2" }).put("reason", why)
+			.put("w", sideLine(pos.barTeam)).put("b", otherLine(pos.barTeam))
+			.put("res", if (r == VPos.DRAW) "1/2-1/2" else if (r == pos.barTeam) "1-0" else "0-1").put("reason", why)
 			.put("uci", "").put("tc", "").put("variant", 0)
 			.put("custom", v.json())
 			.put("vmoves", JSONArray().apply { played.forEach { m -> put(JSONArray().put(VM.from(m)).put(VM.to(m)).put(VM.promo(m))) } })
@@ -1097,15 +1195,15 @@ class VariantGameScreen(a: MainActivity, private val base: Variant, white: Strin
 			if (humans.size == 2) return st.gameFinished(null, 0.5, plies, 0, true, false, false)
 			if (humans.size != 1) return null
 			val bot = botOf(seats[1 - humans[0]]) ?: return null
-			val score = if (r == 2) 0.5 else if (r == humans[0]) 1.0 else 0.0
+			val score = if (r == VPos.DRAW) 0.5 else if (r == humans[0]) 1.0 else 0.0
 			return st.gameFinished(bot, score, plies, 0, false, score >= 1.0 && why == "мат", false)
 		}
 		// на четверых — как в «На четверых»: человек (или люди) в одной команде против ботов
-		val teams = humans.map { it and 1 }.toSet()
+		val teams = humans.map { pos.team(it) }.toSet()
 		if (teams.size != 1) return null
 		val mine = teams.first()
-		if ((0 until n).none { it and 1 != mine && seats[it] != "H" }) return null
-		return st.fourFinished(r == mine, r == 2, plies)
+		if ((0 until n).none { pos.team(it) != mine && seats[it] != "H" && seats[it] != "-" }) return null
+		return st.fourFinished(r == mine, r == VPos.DRAW, plies)
 	}
 
 	private fun finish(r: Int, why: String) {
@@ -1116,7 +1214,7 @@ class VariantGameScreen(a: MainActivity, private val base: Variant, white: Strin
 		Sounds.play(a, Sounds.Kind.END)
 		val reward = giveRewards(r, why)
 		redraw()
-		val head = when (r) { 2 -> "Ничья"; else -> "Победа ${teamName(r)}" }
+		val head = if (r == VPos.DRAW) "Ничья" else "Победа ${teamName(r)}"
 		val body = ui.col(0, 4)
 		body.addView(ui.sub(why.replaceFirstChar { it.uppercase() }, 15f))
 		reward?.lines?.forEach { body.addView(ui.sub(it, 14f)) }
@@ -1125,7 +1223,7 @@ class VariantGameScreen(a: MainActivity, private val base: Variant, white: Strin
 	}
 
 	private fun openReview(head: String, why: String) {
-		a.push(VariantReviewScreen(a, v, played.map { intArrayOf(VM.from(it), VM.to(it), VM.promo(it)) }, "${sideLine(0)} — ${sideLine(1)} · ${v.name}", "$head · $why"))
+		a.push(VariantReviewScreen(a, v, played.map { intArrayOf(VM.from(it), VM.to(it), VM.promo(it)) }, "${sideLine(pos.barTeam)} — ${otherLine(pos.barTeam)} · ${v.name}", "$head · $why"))
 	}
 
 	// ход нейросети: промпт → ответ → проверка
@@ -1185,7 +1283,7 @@ object VariantAnalyzer {
 
 	// Простой движок на чистом материале: перебор с форсированными взятиями. Работает в любом варианте, в том числе там, где Fairy не справляется.
 	private fun materialLine(p: VPos): Triple<Int, Int?, Int?> { // оценка за белых, лучший ход, оценка второй линии
-		val sign = if (p.team(p.turn) == 0) 1 else -1
+		val sign = if (p.team(p.turn) == p.barTeam) 1 else -1
 		fun cp(x: Int) = if (Math.abs(x) >= 500_000) (if (x > 0) 10000 else -10000) * sign else x * sign
 		val depth = if (p.n <= 64) 4 else if (p.n <= 144) 3 else 2
 		var lines = VMaterial(depth).lines(p, depth, 900)
@@ -1209,7 +1307,7 @@ object VariantAnalyzer {
 				val p = positions[i]
 				val r = p.result()
 				if (r >= 0) {
-					val score = when (r) { 0 -> 10000; 1 -> -10000; else -> 0 }
+					val score = if (r == VPos.DRAW) 0 else if (r == p.barTeam) 10000 else -10000
 					BotRunner.main.post { st.evals[i] = score; notify(key) }
 					continue
 				}
@@ -1265,7 +1363,7 @@ object VariantAnalyzer {
 		val wbScore = st.evals[i] ?: return null
 		val after = st.evals[i + 1] ?: return null
 		if (before.legal().size == 1) return MoveClass.FORCED
-		val sign = if (before.team(before.turn) == 0) 1 else -1
+		val sign = if (before.team(before.turn) == before.barTeam) 1 else -1
 		val wb = ru.cersat.chessics.bots.Judge.winPct(wbScore * sign)
 		val wa = ru.cersat.chessics.bots.Judge.winPct(after * sign)
 		val loss = maxOf(0.0, wb - wa)
@@ -1348,7 +1446,7 @@ class VariantReviewScreen(a: MainActivity, private val v: Variant, private val m
 		val last = if (ply > 0) played[ply - 1] else 0
 		board.sq = p.sq
 		board.lastMove = last
-		board.check = p.royals(p.turn).firstOrNull { p.attacked(it, p.foe(p.turn)) } ?: -1
+		board.check = p.royals(p.turn).firstOrNull { p.attackedFrom(it, p.turn) } ?: -1
 		board.fx.clear()
 		board.hint = 0
 		if (st == null) { info.text = "Анализ идёт в фоне…"; buildList(null); board.invalidate(); return }
@@ -1383,7 +1481,7 @@ class VariantReviewScreen(a: MainActivity, private val v: Variant, private val m
 			var acc = 0.0; var cnt = 0
 			val counts = HashMap<MoveClass, Int>()
 			for (i in played.indices) {
-				if (positions[i].team(positions[i].turn) != side) continue
+				if ((positions[i].team(positions[i].turn) == positions[i].barTeam) != (side == 0)) continue
 				val c = classOf(i) ?: continue
 				val sign = if (side == 0) 1 else -1
 				val l = maxOf(0.0, ru.cersat.chessics.bots.Judge.winPct(st.evals[i]!! * sign) - ru.cersat.chessics.bots.Judge.winPct(st.evals[i + 1]!! * sign))
