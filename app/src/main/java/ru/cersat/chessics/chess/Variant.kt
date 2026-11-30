@@ -459,13 +459,36 @@ object VM {
 	fun flags(m: Int) = (m ushr 24) and 0xFF
 }
 
-class VPos(val v: Variant) {
-	val n = v.w * v.h
-	// фигуры выключенных игроков в партию не попадают
-	var sq = v.cells.copyOf().also { a -> for (i in a.indices) if (a[i] != 0 && v.ptype[(a[i] shr 8).coerceIn(0, 3)] == Variant.PT_OFF) a[i] = 0 }
-	var moved = BooleanArray(n)
+// то, что не меняется за партию, считается один раз и общее у всех копий позиции
+class VShared(val v: Variant) {
 	val off = BooleanArray(4) { it >= v.players || v.ptype[it] == Variant.PT_OFF }
 	val skip = BooleanArray(4) { it < v.players && v.ptype[it] == Variant.PT_SKIP }
+	val royalTypes = v.pieces.indices.filter { v.pieces[it].royal }.toSet()
+	val hasRoyalStart = IntArray(4).also { r -> for (c in v.cells) if (c != 0 && (c and 0xFF) - 1 in royalTypes) r[c shr 8]++ }
+	// как далеко от своей клетки фигура может бить (шагающие — на длину самого длинного шага, скользящие — без ограничений)
+	val reach = IntArray(v.pieces.size) { i -> v.pieces[i].moves.maxOfOrNull { if (it.slide) 99 else maxOf(Math.abs(it.dx), Math.abs(it.dy)) } ?: 0 }
+	val promoTypes = v.promo.mapNotNull { name -> v.pieces.indexOfFirst { it.name == name }.takeIf { it >= 0 } }
+	fun effLoss(c: Int): Int = if (v.loss[c] != Variant.L_DEFAULT) v.loss[c] else when (v.win) {
+		Variant.WIN_CAPTURE_ROYAL -> Variant.L_KING
+		Variant.WIN_ALL -> Variant.L_ALL
+		Variant.WIN_CHECKS -> Variant.L_CHECKS
+		else -> Variant.L_MATE
+	}
+	// игрок не может оставить своего короля под боем (мат и шахи): шах для него что-то значит
+	val checkRule = BooleanArray(4) { c -> c < v.players && royalTypes.isNotEmpty() && effLoss(c).let { it == Variant.L_MATE || it == Variant.L_CHECKS } }
+	val trackChecks = v.custom && royalTypes.isNotEmpty() && (0 until v.players).any { effLoss(it) == Variant.L_CHECKS }
+	val hillSet by lazy { v.hillCells().toHashSet() }
+	val promoSets by lazy { Array(4) { c -> v.promoCells(c).toHashSet() } }
+}
+
+class VPos private constructor(val v: Variant, private val sh: VShared, fresh: Boolean) {
+	constructor(v: Variant) : this(v, VShared(v), true)
+	val n = v.w * v.h
+	// фигуры выключенных игроков в партию не попадают
+	var sq = if (!fresh) IntArray(0) else v.cells.copyOf().also { a -> for (i in a.indices) if (a[i] != 0 && v.ptype[(a[i] shr 8).coerceIn(0, 3)] == Variant.PT_OFF) a[i] = 0 }
+	var moved = if (fresh) BooleanArray(n) else BooleanArray(0)
+	val off get() = sh.off
+	val skip get() = sh.skip
 	var out = BooleanArray(4) // проигравшие игроки: их фигуры остаются на доске, но не ходят и не бьют
 	val outWhy = arrayOfNulls<String>(4)
 	var recv = IntArray(4) // сколько шахов получил каждый игрок
@@ -477,32 +500,27 @@ class VPos(val v: Variant) {
 	var quiet = 0
 	companion object { const val DRAW = 9 }
 	var promoted = -1 // команда, чья пешка дошла до клетки превращения (для победы превращением)
-	val history = HashMap<Long, Int>()
-	private val royalTypes = v.pieces.indices.filter { v.pieces[it].royal }.toSet()
-	private val promoTypes = v.promo.mapNotNull { name -> v.pieces.indexOfFirst { it.name == name }.takeIf { it >= 0 } }
-	val hasRoyalStart = IntArray(4).also { r -> for (c in v.cells) if (c != 0 && (c and 0xFF) - 1 in royalTypes) r[c shr 8]++ }
-	// чем проигрывает игрок: своё условие или общее условие победы варианта
-	fun effLoss(c: Int): Int = if (v.loss[c] != Variant.L_DEFAULT) v.loss[c] else when (v.win) {
-		Variant.WIN_CAPTURE_ROYAL -> Variant.L_KING
-		Variant.WIN_ALL -> Variant.L_ALL
-		Variant.WIN_CHECKS -> Variant.L_CHECKS
-		else -> Variant.L_MATE
-	}
+	var history = HashMap<Long, Int>()
+	private var historyShared = false // карта повторов общая с копией — перед записью её надо скопировать
+	private var lg: List<Int>? = null // ходы этой позиции, пока она не изменилась
+	private val royalTypes get() = sh.royalTypes
+	private val promoTypes get() = sh.promoTypes
+	val hasRoyalStart get() = sh.hasRoyalStart
+	fun effLoss(c: Int) = sh.effLoss(c)
 	fun lossN(c: Int) = if (v.loss[c] != Variant.L_DEFAULT) v.lossN[c] else v.nChecks
-	// игрок не может оставить своего короля под боем (мат и шахи): шах для него что-то значит
-	private val checkRule = BooleanArray(4) { c -> c < v.players && royalTypes.isNotEmpty() && effLoss(c).let { it == Variant.L_MATE || it == Variant.L_CHECKS } }
-	private val trackChecks = v.custom && royalTypes.isNotEmpty() && (0 until v.players).any { effLoss(it) == Variant.L_CHECKS }
+	private val checkRule get() = sh.checkRule
+	private val trackChecks get() = sh.trackChecks
 	val barTeam: Int get() = v.teams[(0 until v.players).firstOrNull { !off[it] } ?: 0]
-	private val hillSet by lazy { v.hillCells().toHashSet() }
-	private val promoSets by lazy { Array(4) { c -> v.promoCells(c).toHashSet() } }
+	private val hillSet get() = sh.hillSet
+	private val promoSets get() = sh.promoSets
 
 	fun copy(): VPos {
-		val p = VPos(v)
+		val p = VPos(v, sh, false)
 		p.sq = sq.copyOf(); p.moved = moved.copyOf(); p.turn = turn; p.ep = ep; p.epVictim = epVictim
 		p.checks = checks.copyOf(); p.quiet = quiet; p.promoted = promoted
 		p.out = out.copyOf(); p.recv = recv.copyOf(); p.last = last
 		for (i in 0..3) p.outWhy[i] = outWhy[i]
-		p.history.putAll(history)
+		p.history = history; p.historyShared = true; historyShared = true
 		return p
 	}
 
@@ -579,11 +597,13 @@ class VPos(val v: Variant) {
 
 	private inline fun attackedWhere(s: Int, who: (Int) -> Boolean): Boolean {
 		val tmp = ArrayList<Int>(32)
+		val sx = s % v.w; val sy = s / v.w
 		for (i in 0 until n) {
 			val code = sq[i]
 			if (code == 0) continue
 			val cc = color(code)
 			if (out[cc] || off[cc] || !who(cc)) continue
+			if (sh.reach[(code and 0xFF) - 1] < maxOf(Math.abs(i % v.w - sx), Math.abs(i / v.w - sy))) continue
 			tmp.clear()
 			gen(i, tmp, true)
 			if (tmp.any { VM.to(it) == s }) return true
@@ -631,13 +651,34 @@ class VPos(val v: Variant) {
 	}
 
 	fun legal(): List<Int> {
+		lg?.let { return it }
 		val ps = pseudo()
-		if (!checkRule[turn]) return ps
-		val me = turn
-		return ps.filter { m -> val p = copy(); p.make(m); !p.inCheck(me) }
+		val res = if (!checkRule[turn]) ps else {
+			// ход примеряется прямо на доске и откатывается: для проверки шаха нужны только фигуры на клетках
+			val me = turn
+			val r = ArrayList<Int>(ps.size)
+			for (m in ps) {
+				val fl = VM.flags(m)
+				if (fl and VM.CASTLE != 0) { r.add(m); continue } // рокировка уже проверена на битые клетки
+				val f = VM.from(m); val t = VM.to(m)
+				val sf = sq[f]; val st = sq[t]
+				val ev = if (fl and VM.EP != 0) epVictim else -1
+				val se = if (ev >= 0) sq[ev] else 0
+				sq[t] = sf; sq[f] = 0
+				if (ev >= 0) sq[ev] = 0
+				val bad = inCheck(me)
+				sq[f] = sf; sq[t] = st
+				if (ev >= 0) sq[ev] = se
+				if (!bad) r.add(m)
+			}
+			r
+		}
+		lg = res
+		return res
 	}
 
 	fun make(m: Int) {
+		lg = null
 		val f = VM.from(m); val t = VM.to(m); val fl = VM.flags(m)
 		val code = sq[f]
 		val d = def(code)
@@ -677,7 +718,13 @@ class VPos(val v: Variant) {
 		return 31 * (31 * hsh + turn) + ep
 	}
 
-	fun record() { val k = key(); history[k] = (history[k] ?: 0) + 1 }
+	fun record() {
+		if (historyShared) { history = HashMap(history); historyShared = false }
+		val k = key(); history[k] = (history[k] ?: 0) + 1
+	}
+
+	// после того, как кто-то снаружи поменял состояние игроков (сдача) — ходы надо посчитать заново
+	fun invalidate() { lg = null }
 
 	// -1 — идёт; 0..4 — победила команда (на двоих — белые/чёрные); DRAW — ничья.
 	// Вызывать после каждого хода: в партии с особыми правилами здесь выбывают проигравшие игроки и ход переходит дальше.
@@ -703,7 +750,7 @@ class VPos(val v: Variant) {
 		return -1
 	}
 
-	private fun lose(c: Int, why: String) { out[c] = true; outWhy[c] = why }
+	private fun lose(c: Int, why: String) { out[c] = true; outWhy[c] = why; lg = null }
 
 	// почему игрок выбывает (null — не выбывает)
 	private fun dyingReason(c: Int): String? {
@@ -730,7 +777,7 @@ class VPos(val v: Variant) {
 			val teamsLeft = movers.map { team(it) }.toSet()
 			if (teamsLeft.isEmpty()) return DRAW
 			if (teamsLeft.size == 1) return teamsLeft.first()
-			if (off[turn] || out[turn] || skip[turn]) { turn = next(turn); continue }
+			if (off[turn] || out[turn] || skip[turn]) { turn = next(turn); lg = null; continue }
 			if (legal().isNotEmpty()) {
 				if (quiet >= 50 * movers.size) return DRAW
 				if ((history[key()] ?: 0) >= 3) return DRAW
@@ -814,6 +861,7 @@ class VMaterial(private val depth: Int) : VBot {
 		if (moves.size == 1) return moves[0]
 		deadline = System.currentTimeMillis() + 2500
 		stop = false
+		java.util.Arrays.fill(ttKey, 0L)
 		var best = moves.shuffled()
 		var bestMove = best[0]
 		for (d in 1..depth) {
@@ -844,6 +892,7 @@ class VMaterial(private val depth: Int) : VBot {
 		if (moves.isEmpty()) return emptyList()
 		deadline = System.currentTimeMillis() + ms
 		stop = false
+		java.util.Arrays.fill(ttKey, 0L)
 		var done: List<Pair<Int, Int>> = emptyList()
 		var order = moves
 		for (d in 1..depth) {
@@ -871,21 +920,60 @@ class VMaterial(private val depth: Int) : VBot {
 	private fun evalFor(p: VPos) = p.materialFor(root)
 	private fun term(r: Int, ply: Int) = if (r == VPos.DRAW) 0 else if (r == root) WIN - ply else -WIN + ply
 
+	// таблица позиций: ключ, глубина, граница (0 точно, 1 не меньше, 2 не больше), счёт, лучший ход
+	private val TT_SIZE = 1 shl 17
+	private val ttKey = LongArray(TT_SIZE)
+	private val ttScore = IntArray(TT_SIZE)
+	private val ttMove = IntArray(TT_SIZE)
+	private val ttInfo = IntArray(TT_SIZE) // глубина * 4 + граница
+	private val killers = Array(64) { IntArray(2) }
+
+	private fun ttKeyOf(p: VPos): Long {
+		var k = p.key()
+		for (c in 0 until p.players) if (p.out[c]) k = k * 1_000_003L + 7 + c
+		for (c in 0 until p.players) if (p.recv[c] != 0) k = k * 31 + p.recv[c] * 5 + c
+		return k
+	}
+
 	// счёт всегда за команду root: её игроки выбирают наибольшее, все остальные — наименьшее
 	private fun search(p: VPos, d: Int, a0: Int, b0: Int, ply: Int): Int {
 		if (timeUp()) return 0
 		val r = p.result()
 		if (r >= 0) return term(r, ply)
 		if (d <= 0) return quiesce(p, a0, b0, 0)
-		val maxing = p.team(p.turn) == root
 		var a = a0; var b = b0
+		val key = ttKeyOf(p)
+		val slot = (key xor (key ushr 29)).toInt() and (TT_SIZE - 1)
+		var hashMove = 0
+		if (ttKey[slot] == key) {
+			hashMove = ttMove[slot]
+			val sd = ttInfo[slot] shr 2
+			if (sd >= d) {
+				val sc = ttScore[slot]
+				when (ttInfo[slot] and 3) {
+					0 -> return sc
+					1 -> { if (sc >= b) return sc; if (sc > a) a = sc }
+					else -> { if (sc <= a) return sc; if (sc < b) b = sc }
+				}
+			}
+		}
+		val maxing = p.team(p.turn) == root
 		var best = if (maxing) -WIN * 3 else WIN * 3
-		for (m in order(p, p.legal())) {
+		var bestMove = 0
+		val kl = killers[ply.coerceAtMost(63)]
+		for (m in order(p, p.legal(), hashMove, kl)) {
 			val q = p.copy(); q.make(m); q.record()
 			val sc = search(q, d - 1, a, b, ply + 1)
 			if (stop) return 0
-			if (maxing) { if (sc > best) best = sc; if (best > a) a = best } else { if (sc < best) best = sc; if (best < b) b = best }
-			if (a >= b) break
+			if (maxing) { if (sc > best) { best = sc; bestMove = m }; if (best > a) a = best } else { if (sc < best) { best = sc; bestMove = m }; if (best < b) b = best }
+			if (a >= b) {
+				if (p.sq[VM.to(m)] == 0 && kl[0] != m) { kl[1] = kl[0]; kl[0] = m }
+				break
+			}
+		}
+		if (best > -WIN / 2 && best < WIN / 2) {
+			ttKey[slot] = key; ttScore[slot] = best; ttMove[slot] = bestMove
+			ttInfo[slot] = (d shl 2) or (if (best <= a0) 2 else if (best >= b0) 1 else 0)
 		}
 		return best
 	}
@@ -909,9 +997,10 @@ class VMaterial(private val depth: Int) : VBot {
 		return best
 	}
 
-	private fun order(p: VPos, ms: List<Int>) = ms.sortedByDescending { m ->
+	private fun order(p: VPos, ms: List<Int>, hashMove: Int = 0, kl: IntArray? = null) = ms.sortedByDescending { m ->
 		val t = p.sq[VM.to(m)]
-		(if (t != 0) p.def(t).value * 10 + (if (p.def(t).royal) 100000 else 0) - p.def(p.sq[VM.from(m)]).value else 0) + (if (VM.promo(m) != 0) 5000 else 0)
+		(if (m == hashMove) 10_000_000 else 0) + (if (kl != null && t == 0 && (m == kl[0] || m == kl[1])) 50 else 0) +
+			(if (t != 0) p.def(t).value * 10 + (if (p.def(t).royal) 100000 else 0) - p.def(p.sq[VM.from(m)]).value else 0) + (if (VM.promo(m) != 0) 5000 else 0)
 	}
 }
 
@@ -944,6 +1033,9 @@ class VAlgorithm(private val level: Int) : VBot {
 			return sum
 		}
 		val hangBefore = if (level >= 2) hangingNow(p) else 0
+		val matBefore = p.materialFor(myTeam)
+		// эндшпиль: на доске почти не осталось тяжёлых фигур
+		val endgame = p.sq.sumOf { c -> if (c == 0) 0 else p.def(c).let { d -> if (d.royal || d.pawn) 0 else d.value } } <= 1300
 		for (m in moves) {
 			val q = p.copy(); q.make(m)
 			val r = q.result()
@@ -978,7 +1070,7 @@ class VAlgorithm(private val level: Int) : VBot {
 					val gain = center(p.v, VM.to(m)) - center(p.v, VM.from(m))
 					sc += gain * (if (mover.pawn) 25 else 40)
 					// не бросать короля вперёд без нужды
-					if (mover.royal && VM.flags(m) and VM.CASTLE == 0 && p.v.castling) sc -= 30
+					if (mover.royal && VM.flags(m) and VM.CASTLE == 0 && p.v.castling && !endgame) sc -= 30
 					if (VM.flags(m) and VM.CASTLE != 0) sc += 120
 					// пешка, идущая к клетке превращения, — ценна
 					if (mover.pawn) {
@@ -987,20 +1079,53 @@ class VAlgorithm(private val level: Int) : VBot {
 						if (lx * 2 >= far) sc += (lx * 2 - far + 1) * 6.0
 					}
 				}
+				if (level >= 3) {
+					val from = VM.from(m); val to = VM.to(m)
+					// выигрывая — меняем фигуры, проигрывая — держим их на доске
+					if (target != 0 && !mover.royal && p.def(target).value >= mover.value - 50) sc += if (matBefore > 200) 40.0 else if (matBefore < -200) -40.0 else 0.0
+					// повторения: выигрывая — уходим от них, проигрывая — ищем ничью
+					if ((q.history[q.key()] ?: 0) >= 1) sc += if (matBefore > 200) -300.0 else if (matBefore < -200) 120.0 else -30.0
+					// пешки возле своего короля — его укрытие, без нужды не трогаем
+					if (mover.pawn && p.royals(me).any { k -> Math.max(Math.abs(p.x(k) - p.x(from)), Math.abs(p.y(k) - p.y(from))) <= 1 }) sc -= 25
+					// в эндшпиле король идёт в центр
+					if (mover.royal && endgame) sc += (center(p.v, to) - center(p.v, from)) * 60
+					// проходная пешка: впереди на её вертикали нет вражеских пешек
+					if (mover.pawn && VM.promo(m) == 0) {
+						val c = p.color(p.sq[from]); val col = p.x(to)
+						val blocked = (0 until p.n).any { s -> s % p.v.w == col && p.sq[s] != 0 && p.def(p.sq[s]).pawn && p.hostile(p.color(p.sq[s]), me) && p.v.toLy(c, s) > p.v.toLy(c, to) }
+						if (!blocked) sc += 40 + p.v.toLy(c, to) * 8.0
+					}
+				}
 				// вилки: сколько ценных фигур соперника бьёт фигура с нового места
 				if (level >= 4 && small) {
 					val savedTurn = q.turn
 					q.turn = me
-					val hits = q.pseudo().filter { VM.from(it) == VM.to(m) && q.sq[VM.to(it)] != 0 && q.hostile(q.color(q.sq[VM.to(it)]), me) }.map { q.def(q.sq[VM.to(it)]) }
+					val hitMoves = q.pseudo().filter { VM.from(it) == VM.to(m) && q.sq[VM.to(it)] != 0 && q.hostile(q.color(q.sq[VM.to(it)]), me) }
 					q.turn = savedTurn
+					val hits = hitMoves.map { q.def(q.sq[VM.to(it)]) }
 					val forks = hits.count { it.royal || it.value > moverVal }
 					if (forks >= 2) sc += 400
+					// угроза: бьём незащищённую фигуру или более ценную, чем наша
+					for (h in hitMoves) {
+						val d = q.def(q.sq[VM.to(h)])
+						if (d.royal) continue
+						if (!q.attacked(VM.to(h), q.team(q.color(q.sq[VM.to(h)])))) sc += d.value * 1.2
+						else if (d.value > moverVal) sc += (d.value - moverVal) * 0.8
+					}
 					// не пропустить мат в один ход: смотрим ответы соперника
 					if (!cancel() && q.players == 2) {
+						var worst = 0
 						for (reply in q.legal()) {
 							val z = q.copy(); z.make(reply)
-							if (z.result().let { it >= 0 && it != VPos.DRAW && it != myTeam }) { sc -= 5000.0; break }
+							if (z.result().let { it >= 0 && it != VPos.DRAW && it != myTeam }) { sc -= 5000.0; worst = 0; break }
+							// мастер ещё смотрит, сколько соперник выиграет взятием в ответ (с учётом того, что мы можем отбить)
+							val tgt = q.sq[VM.to(reply)]
+							if (level >= 5 && tgt != 0 && !q.def(tgt).royal) {
+								val atk = q.def(q.sq[VM.from(reply)]).value
+								worst = maxOf(worst, q.def(tgt).value - if (z.attacked(VM.to(reply), myTeam)) atk else 0)
+							}
 						}
+						sc -= worst * 5.0
 					}
 				}
 				sc += Math.random() * 20

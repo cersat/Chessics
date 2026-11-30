@@ -992,6 +992,7 @@ class VariantGameScreen(a: MainActivity, base0: Variant, white: String, black: S
 		val others = (0 until n).filter { seats[it] != "-" && !pos.out[it] && pos.team(it) != team }.map { pos.team(it) }.toSet()
 		if (others.size <= 1) { finish(others.firstOrNull() ?: VPos.DRAW, why); return }
 		for (c in 0 until n) if (pos.team(c) == team && !pos.out[c] && seats[c] != "-") { pos.out[c] = true; pos.outWhy[c] = why }
+		pos.invalidate()
 		val r = pos.result()
 		if (r >= 0) finish(r, reasonFor(r)) else { redraw(); maybeBot() }
 	}
