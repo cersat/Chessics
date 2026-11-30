@@ -855,7 +855,7 @@ class VariantGameScreen(a: MainActivity, base0: Variant, white: String, black: S
 			else VBots.bot(s)
 		}
 	}
-	init { if (!placing0) makeBots() }
+	init { if (!placing0) { makeBots(); startFairCheck() } }
 	private var linkLost = false
 	private fun myTeam() = seats.indices.firstOrNull { seats[it] == "H" }?.let { pos.team(it) } ?: -1
 	private val neuralBox by lazy { ui.col(0, 0) }
@@ -1079,6 +1079,7 @@ class VariantGameScreen(a: MainActivity, base0: Variant, white: String, black: S
 		pos = VPos(v).also { it.record() }
 		board.v = v
 		board.onPlace = null; board.placeCells = emptySet()
+		startFairCheck()
 		token++
 		makeBots()
 		val r = pos.result()
@@ -1194,8 +1195,34 @@ class VariantGameScreen(a: MainActivity, base0: Variant, white: String, black: S
 	}
 
 	// награды и статистика, как в обычных партиях: победа над ботом в своём варианте — это победа над ботом
+	// защита рейтинга: если на старте уже есть форсированный мат или перевес больше +3 у любой стороны, партия не идёт в зачёт
+	private var unratedNote: String? = null
+	@Volatile private var fairNote: String? = null
+	@Volatile private var gone = false
+	private var fairThread: Thread? = null
+
+	// проверка стартовой позиции идёт в фоне с начала партии (после расстановки — с первого хода)
+	private fun startFairCheck() {
+		if (link != null || fairThread != null || seats.none { it == "H" }) return
+		val start = VPos(v)
+		fairThread = Thread { fairNote = try { unfairStart(start) } catch (e: Exception) { null } }.also { it.isDaemon = true; it.start() }
+	}
+
+	private fun unfairStart(p: VPos): String? {
+		val teams = (0 until v.players).filter { v.ptype[it] != Variant.PT_OFF }.map { v.teams[it] }.toSet()
+		if (teams.any { p.materialFor(it) > 300 }) return "на старте у одной из сторон перевес больше +3"
+		val best = VMaterial(1).lines(p, 8, 5000) { gone }.maxOfOrNull { it.second } ?: return null
+		if (best >= 500_000 || best <= -500_000) return "на первом ходу есть форсированный мат"
+		if (best > 300 || best < -300) return "на первом ходу у одной из сторон перевес больше +3"
+		return null
+	}
+
 	private fun giveRewards(r: Int, why: String): ru.cersat.chessics.data.Store.Reward? {
 		if (link != null || played.isEmpty()) return null
+		if (seats.any { it == "H" }) {
+			fairThread?.join(6000)
+			fairNote?.let { unratedNote = "Партия не идёт в рейтинг и награды: $it."; return null }
+		}
 		val humans = seats.indices.filter { seats[it] == "H" }
 		val st = a.store
 		val plies = played.size
@@ -1226,6 +1253,7 @@ class VariantGameScreen(a: MainActivity, base0: Variant, white: String, black: S
 		val body = ui.col(0, 4)
 		body.addView(ui.sub(why.replaceFirstChar { it.uppercase() }, 15f))
 		reward?.lines?.forEach { body.addView(ui.sub(it, 14f)) }
+		unratedNote?.let { body.addView(ui.sub(it, 14f)) }
 		if (link != null) a.dialog(head, body, "Посмотреть доску" to {}, "Анализ партии" to { openReview(head, why) }, "В меню" to { a.showTab(2) })
 		else a.dialog(head, body, "Анализ партии" to { openReview(head, why) }, "Ещё партия" to { a.replace(again()) }, "В меню" to { a.showTab(2) })
 	}
@@ -1257,6 +1285,7 @@ class VariantGameScreen(a: MainActivity, base0: Variant, white: String, black: S
 
 	override fun dispose() {
 		token++
+		gone = true
 		if (fairyPlan != null) Stockfish.fairyCustom.stop()
 		if (link != null) { if (result < 0 && myTeam() >= 0) link.send(JSONObject().put("t", "resign").put("team", myTeam())); link.close() }
 	}
